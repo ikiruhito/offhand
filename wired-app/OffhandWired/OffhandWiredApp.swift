@@ -10,6 +10,7 @@ struct OffhandWiredApp: App {
         let server = WiredServer()
         _server = StateObject(wrappedValue: server)
         _relay = StateObject(wrappedValue: RelayClient())
+        BackgroundAudio.shared.start()
         server.start()
     }
 

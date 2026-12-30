@@ -17,6 +17,15 @@ final class RelayClient: ObservableObject {
     private var callbackInstalled = false
     private var callbackToken = UUID()
 
+    private var wantConnected = false
+    private var lastHost: String?
+    private var lastPort: UInt16?
+    private var reconnectWired: WiredServer?
+    private var reconnectWorkItem: DispatchWorkItem?
+    private var reconnectToken = UUID()
+    private var reconnectAttempt = 0
+    private let reconnectDelays: [TimeInterval] = [2, 4, 8, 16, 30]
+
     private let maximumFrameLength: UInt32 = 32 * 1024 * 1024
 
     func connect(host: String, port: String, wired: WiredServer) {
@@ -30,28 +39,56 @@ final class RelayClient: ObservableObject {
 
     func connect(host: String, port: UInt16, wired: WiredServer) {
         queue.async { [weak self] in
-            self?.connectOnQueue(host: host, port: port, wired: wired)
+            guard let self = self else { return }
+            self.cancelScheduledReconnectOnQueue()
+            self.reconnectAttempt = 0
+            self.wantConnected = false
+            self.connectOnQueue(
+                host: host,
+                port: port,
+                wired: wired,
+                reconnecting: false
+            )
         }
     }
 
     func disconnect() {
         queue.async { [weak self] in
             guard let self = self else { return }
+            self.wantConnected = false
+            self.cancelScheduledReconnectOnQueue()
+            self.reconnectAttempt = 0
             self.cleanupOnQueue()
             self.publishStatus("已断开")
         }
     }
 
-    private func connectOnQueue(host: String, port: UInt16, wired: WiredServer) {
+    private func connectOnQueue(
+        host: String,
+        port: UInt16,
+        wired: WiredServer,
+        reconnecting: Bool
+    ) {
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanHost.isEmpty else {
+            if !reconnecting {
+                wantConnected = false
+            }
             publishStatus("host 不能为空")
             return
         }
         guard port > 0, let endpointPort = NWEndpoint.Port(rawValue: port) else {
+            if !reconnecting {
+                wantConnected = false
+            }
             publishStatus("端口无效")
             return
         }
+
+        wantConnected = true
+        lastHost = cleanHost
+        lastPort = port
+        reconnectWired = wired
 
         if connection != nil || callbackInstalled {
             cleanupOnQueue()
@@ -79,14 +116,26 @@ final class RelayClient: ObservableObject {
             switch state {
             case .setup, .preparing:
                 self.isReady = false
-                self.publishStatus("正在连接…")
+                self.publishStatus(
+                    reconnecting ? "重连中：正在连接…" : "正在连接…"
+                )
 
             case .waiting(let error):
                 self.isReady = false
-                self.publishStatus("等待网络：\(error.localizedDescription)")
+                if reconnecting {
+                    self.publishStatus(
+                        "重连中：等待网络：\(error.localizedDescription)"
+                    )
+                } else {
+                    self.publishStatus(
+                        "等待网络：\(error.localizedDescription)"
+                    )
+                }
 
             case .ready:
                 self.isReady = true
+                self.cancelScheduledReconnectOnQueue()
+                self.reconnectAttempt = 0
                 self.publishStatus("已连接服务器")
                 if !self.receiveStarted {
                     guard let wired = self.wired else {
@@ -99,19 +148,20 @@ final class RelayClient: ObservableObject {
                 }
 
             case .failed(let error):
+                let reason = "连接失败：\(error.localizedDescription)"
                 self.cleanupOnQueue()
-                self.publishStatus("连接失败：\(error.localizedDescription)")
+                self.handleDisconnectOnQueue(reason: reason)
 
             case .cancelled:
                 self.cleanupOnQueue()
-                self.publishStatus("已断开")
+                self.handleDisconnectOnQueue(reason: "已断开")
 
             @unknown default:
                 break
             }
         }
 
-        publishStatus("正在连接…")
+        publishStatus(reconnecting ? "重连中：正在连接…" : "正在连接…")
         newConnection.start(queue: queue)
     }
 
@@ -135,14 +185,15 @@ final class RelayClient: ObservableObject {
             }
 
             if let error = error {
+                let reason = "服务器连接中断：\(error.localizedDescription)"
                 self.cleanupOnQueue()
-                self.publishStatus("服务器连接中断：\(error.localizedDescription)")
+                self.handleDisconnectOnQueue(reason: reason)
                 return
             }
 
             if isComplete {
                 self.cleanupOnQueue()
-                self.publishStatus("服务器已断开")
+                self.handleDisconnectOnQueue(reason: "服务器已断开")
                 return
             }
 
@@ -226,6 +277,60 @@ final class RelayClient: ObservableObject {
                 self.publishStatus("转发回服务器失败：\(error.localizedDescription)")
             }
         })
+    }
+
+    private func handleDisconnectOnQueue(reason: String) {
+        if wantConnected {
+            scheduleReconnectOnQueue(reason: reason)
+        } else {
+            publishStatus(reason)
+        }
+    }
+
+    private func scheduleReconnectOnQueue(reason: String) {
+        guard wantConnected,
+              let host = lastHost,
+              let port = lastPort,
+              let wired = reconnectWired else {
+            publishStatus(reason)
+            return
+        }
+
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+
+        let token = UUID()
+        reconnectToken = token
+
+        let delayIndex = min(reconnectAttempt, reconnectDelays.count - 1)
+        let delay = reconnectDelays[delayIndex]
+        reconnectAttempt += 1
+
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self = self,
+                  self.reconnectToken == token,
+                  self.wantConnected else {
+                return
+            }
+
+            self.reconnectWorkItem = nil
+            self.connectOnQueue(
+                host: host,
+                port: port,
+                wired: wired,
+                reconnecting: true
+            )
+        }
+
+        reconnectWorkItem = workItem
+        queue.asyncAfter(deadline: .now() + delay, execute: workItem)
+        publishStatus("\(reason)，重连中（\(Int(delay)) 秒后重试）")
+    }
+
+    private func cancelScheduledReconnectOnQueue() {
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        reconnectToken = UUID()
     }
 
     private func cleanupOnQueue() {
