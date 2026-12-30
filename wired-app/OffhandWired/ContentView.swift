@@ -16,6 +16,7 @@ struct ContentView: View {
     @State private var screenshotStatus = "尚未收到截图"
     @State private var lastActionStatus = ""
     @State private var didConfigureFrameHandler = false
+    @State private var didAutoConnectRelay = false
 
     init(wired: WiredServer, relay: RelayClient) {
         _wired = ObservedObject(wrappedValue: wired)
@@ -51,6 +52,8 @@ struct ContentView: View {
 
                     HStack {
                         Button("连接") {
+                            // 手动操作后不再因后续页面回调重复触发自动连接。
+                            didAutoConnectRelay = true
                             relay.connect(
                                 host: relayHost,
                                 port: relayPort,
@@ -106,6 +109,7 @@ struct ContentView: View {
             UIApplication.shared.isIdleTimerDisabled = true
             configureFrameHandlerIfNeeded()
             backgroundAudio.refreshStatus()
+            autoConnectRelayIfNeeded()
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
@@ -131,6 +135,20 @@ struct ContentView: View {
         case .failed(let reason):
             return "失败原因：\(reason)"
         }
+    }
+
+    private func autoConnectRelayIfNeeded() {
+        guard !didAutoConnectRelay else { return }
+        didAutoConnectRelay = true
+
+        let cleanHost = relayHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty else { return }
+
+        relay.connect(
+            host: cleanHost,
+            port: relayPort,
+            wired: wired
+        )
     }
 
     private func screenshotPayload() -> Data {
