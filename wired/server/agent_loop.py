@@ -24,6 +24,7 @@ SYSTEM_PROMPT = """你是 Offhand 的电脑操作决策器。根据当前屏幕�
 - click: {"button":"left|right|middle","count":1}，在当前光标位置点击。
 - type_text: {"text":"要输入的文字"}，支持中文。
 - key: {"key":"enter"} 或 {"vk":13}；可加 modifier，位为 1=Ctrl、2=Shift、4=Alt、8=Win。
+- run_command: {"command":"PowerShell命令","timeout":60}，后台 PowerShell 执行、不抢桌面；优先用命令做文件/文档/查询类任务（后台执行不打扰用户建模），只有必须看界面点按钮才用键鼠；命令里写文件用UTF-8。
 - stop: {}，释放输入。
 - screenshot: {}，主动再截一张（通常不必使用，系统会自动截图）。
 
@@ -142,6 +143,10 @@ def execute_decision(bridge, decision):
             modifier=args.get("modifier", 0),
             key_name=args.get("key"),
         )
+    if action == "run_command":
+        return bridge.run_command(
+            args["command"], timeout=args.get("timeout", 60)
+        )
     if action == "stop":
         return bridge.stop()
     if action == "screenshot":
@@ -207,3 +212,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
