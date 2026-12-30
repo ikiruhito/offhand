@@ -12,7 +12,7 @@
 中转按完整帧做基础协议校验后转发，不解析动作语义。
 
 安全边界（如实写清）：
-- 控制端只绑 127.0.0.1，能发键鼠指令的只有服务器本机进程。
+- 控制端只绑本机，能发命令的只有服务器本机进程；键鼠指令同样如此。
 - 手机端口对外监听且 App 目前没有令牌字段，任何人连上手机端口都能冒充
   手机（收到动作帧、回假截图），但拿不到控制权。正式长期用之前应给
   App 加配对令牌；下午验证阶段先这样，验证完可关掉中转。
@@ -65,11 +65,24 @@ def validate_controller_frame(raw, opcode):
 
     返回可能要规范化后的完整 raw 帧，不在这里做跨帧拼接或修复。
     """
-    if opcode < 0x01 or opcode > 0x08:
+    if opcode < 0x01 or opcode > 0x09:
         raise ValueError("opcode 0x%02x not allowed" % opcode)
 
     payload = raw[5:]
     if opcode == 0x01:
+        return raw
+
+    if opcode == 0x09:
+        # 远程命令：4B id + 2B timeoutSec + 非空 UTF-8 命令。
+        if len(payload) < 7 or len(payload) > 6 + 65536:
+            raise ValueError(
+                "opcode 0x09 payload length %d invalid" % len(payload)
+            )
+        timeout_sec = struct.unpack(">H", payload[4:6])[0]
+        if timeout_sec > 600:
+            raise ValueError("command timeout %d > 600" % timeout_sec)
+        if not payload[6:]:
+            raise ValueError("command must not be empty")
         return raw
 
     expected = CONTROLLER_FIXED_LENGTHS.get(opcode)
@@ -171,8 +184,8 @@ def pump(relay, role, sock):
                     )
                     continue
             else:
-                # 手机到控制端只可能出现 pong 和截图。
-                if opcode not in (0x87, 0x88):
+                # 手机到控制端只可能出现 pong、截图和远程命令响应。
+                if opcode not in (0x87, 0x88, 0x89):
                     log(
                         "phone -> controller bad frame dropped: "
                         "opcode=0x%02x payload=%d bytes"
@@ -226,7 +239,7 @@ def main():
     args = parser.parse_args()
 
     relay = Relay()
-    # 控制端永远只绑本机：能发键鼠指令的入口不出服务器。
+    # 控制端永远只绑本机：能发键鼠或远程命令的入口不出服务器。
     threading.Thread(
         target=serve,
         args=(relay, "controller", "127.0.0.1", args.controller_port),
@@ -236,3 +249,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
