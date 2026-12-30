@@ -625,6 +625,10 @@ final class RelayClient: ObservableObject {
                         self.publishEventOnQueue(
                             "截图请求未发送到电脑（电脑未连接或隧道异常）：\(error.localizedDescription)"
                         )
+                    } else if opcode == 0x09 {
+                        self.publishEventOnQueue(
+                            "命令帧未发送到电脑：\(error.localizedDescription)"
+                        )
                     } else {
                         self.publishEventOnQueue(
                             "中转帧 \(opcodeText) 未发送到电脑：\(error.localizedDescription)"
@@ -639,8 +643,8 @@ final class RelayClient: ObservableObject {
         opcode: UInt8,
         payload: Data
     ) -> String? {
-        guard opcode >= 0x01, opcode <= 0x08 else {
-            return "opcode 不在 0x01-0x08 范围内"
+        guard opcode >= 0x01, opcode <= 0x09 else {
+            return "opcode 不在 0x01-0x09 范围内"
         }
 
         let expectedLength: Int?
@@ -661,6 +665,8 @@ final class RelayClient: ObservableObject {
             expectedLength = 0
         case 0x08:
             expectedLength = 3
+        case 0x09:
+            expectedLength = nil
         default:
             return "不支持的 opcode"
         }
@@ -682,6 +688,22 @@ final class RelayClient: ObservableObject {
             }
             guard quality == 0 || (quality >= 1 && quality <= 100) else {
                 return "截图质量 \(quality) 不在 1-100 范围内"
+            }
+        }
+
+        if opcode == 0x09 {
+            // payload = [id:uint32 大端][timeoutSec:uint16 大端][命令 UTF-8]，命令字节数 <= 65536。
+            guard payload.count >= 7, payload.count <= 6 + 65536 else {
+                return "远程命令 payload 长度无效：\(payload.count)，应在 7-\(6 + 65536) 之间"
+            }
+            let headerBytes = Array(payload.prefix(6))
+            let timeoutSec = (Int(headerBytes[4]) << 8) | Int(headerBytes[5])
+            guard timeoutSec <= 600 else {
+                return "远程命令 timeoutSec \(timeoutSec) 超过 600"
+            }
+            let commandBytes = payload.dropFirst(6)
+            guard !commandBytes.isEmpty else {
+                return "远程命令内容为空"
             }
         }
 
@@ -711,6 +733,9 @@ final class RelayClient: ObservableObject {
                 if opcode == 0x87 {
                     self.awaitingPong = false
                     self.publishLastPongOnQueue(Date())
+                }
+                if opcode == 0x89 {
+                    self.publishEventOnQueue("收到命令结果，正在转发服务器")
                 }
                 self.writeFrameToServerOnQueue(
                     opcode: opcode,
