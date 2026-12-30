@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0
 import Combine
 import Foundation
 import Network
@@ -21,15 +21,10 @@ public enum WiredServerError: Error {
     case invalidFrameLength(UInt32)
 }
 
-/// iPhone 侧 USB 隧道端：在 47821 监听，供 Windows 接收端通过 usbmux 连接。
+/// iPhone 侧 USB 隧道端：在 47821 监听，供电脑接收端通过 usbmux 连接。
 ///
-/// 与服务器中转的约定（由 App 上层实现，本文件不主动连接任何服务器）：
-/// 1. App 另建一条到服务器的 TCP 中转连接，地址由部署配置注入，不写在本文件中。
-/// 2. 服务器发给 App 的是统一完整帧；上层解析后调用 send(opcode:payload:) 发往 USB 隧道。
-/// 3. onFrame 返回 USB 隧道收到的帧；上层需重新拼成 [4B 长度][opcode][payload] 后写给服务器。
-/// 4. 0x88 的 payload 就是 JPEG；0x87 的 payload 为空。动作帧通常没有应答。
-/// 5. App 被切到后台、被系统挂起或网络中转断开时，上层应断开 USB 对端或发 0x06，
-///    Windows 接收端也会在 socket 断开时执行全释放。
+/// 本文件不主动连接服务器。上层负责把服务器帧交给 send，
+/// 并通过 addFrameHandler 接收 USB 隧道帧后重新封装给服务器。
 public final class WiredServer: ObservableObject {
     public enum Status: Equatable {
         case stopped
@@ -39,13 +34,39 @@ public final class WiredServer: ObservableObject {
     }
 
     @Published public private(set) var status: Status = .stopped
+    @Published public private(set) var lastScreenshotData: Data?
+    @Published public private(set) var lastScreenshotAt: Date?
 
-    /// 回调在内部串行队列执行；上层如更新 UI 需切到主线程。
-    public var onFrame: ((WiredFrame) -> Void)?
-    /// 已建立的 USB 对端断开时调用，适合上层做清理；不是可靠的“停止键”替代物。
+    /// 兼容旧调用方。内部同样走 handler 注册表，所有 handler 均在串行队列调用。
+    public var onFrame: ((WiredFrame) -> Void)? {
+        get {
+            if isOnQueue {
+                return compatibilityHandlerOnQueue()
+            }
+            return queue.sync {
+                self.compatibilityHandlerOnQueue()
+            }
+        }
+        set {
+            if isOnQueue {
+                setCompatibilityHandlerOnQueue(newValue)
+            } else {
+                queue.sync {
+                    self.setCompatibilityHandlerOnQueue(newValue)
+                }
+            }
+        }
+    }
+
+    /// 已建立的 USB 对端断开时调用；回调在内部串行队列执行。
     public var onDisconnect: (() -> Void)?
 
     private let queue = DispatchQueue(label: "offhand.wired.usb-server", qos: .userInitiated)
+    private let queueSpecificKey = DispatchSpecificKey<Void>()
+
+    private var frameHandlers: [UUID: (WiredFrame) -> Void] = [:]
+    private var compatibilityHandlerToken: UUID?
+
     private var listener: NWListener?
     private var connection: NWConnection?
     private var receiveBuffer = Data()
@@ -54,7 +75,44 @@ public final class WiredServer: ObservableObject {
 
     private let maxFrameLength: UInt32 = 32 * 1024 * 1024
 
-    public init() {}
+    public init() {
+        queue.setSpecific(key: queueSpecificKey, value: ())
+    }
+
+    /// 当前是否已有 ready 的电脑接收端。同步返回但不允许在内部队列自死锁。
+    public var isComputerConnected: Bool {
+        if isOnQueue {
+            return ready && connection != nil
+        }
+        return queue.sync {
+            self.ready && self.connection != nil
+        }
+    }
+
+    @discardableResult
+    public func addFrameHandler(
+        _ handler: @escaping (WiredFrame) -> Void
+    ) -> UUID {
+        let token = UUID()
+        if isOnQueue {
+            frameHandlers[token] = handler
+        } else {
+            queue.sync {
+                self.frameHandlers[token] = handler
+            }
+        }
+        return token
+    }
+
+    public func removeFrameHandler(_ token: UUID) {
+        if isOnQueue {
+            frameHandlers.removeValue(forKey: token)
+        } else {
+            queue.sync {
+                self.frameHandlers.removeValue(forKey: token)
+            }
+        }
+    }
 
     public func start(port: UInt16 = 47821) {
         queue.async { [weak self] in
@@ -155,6 +213,30 @@ public final class WiredServer: ObservableObject {
         }
     }
 
+    private var isOnQueue: Bool {
+        DispatchQueue.getSpecific(key: queueSpecificKey) != nil
+    }
+
+    private func compatibilityHandlerOnQueue() -> ((WiredFrame) -> Void)? {
+        guard let token = compatibilityHandlerToken else { return nil }
+        return frameHandlers[token]
+    }
+
+    private func setCompatibilityHandlerOnQueue(
+        _ handler: ((WiredFrame) -> Void)?
+    ) {
+        if let oldToken = compatibilityHandlerToken {
+            frameHandlers.removeValue(forKey: oldToken)
+            compatibilityHandlerToken = nil
+        }
+
+        if let handler = handler {
+            let token = UUID()
+            frameHandlers[token] = handler
+            compatibilityHandlerToken = token
+        }
+    }
+
     private func accept(_ newConnection: NWConnection) {
         // 一次只服务一个接收端；新连接替换旧连接。
         self.connection?.cancel()
@@ -211,7 +293,7 @@ public final class WiredServer: ObservableObject {
 
     private func drainFrames() throws {
         while receiveBuffer.count >= 4 {
-            // Data 经过删除后可能有非零 startIndex，因此这里只用顺序前缀和数组索引。
+            // Data 经过删除后可能有非零 startIndex，只用顺序前缀和数组索引。
             let header = Array(receiveBuffer.prefix(4))
             let length: UInt32 =
                 (UInt32(header[0]) << 24) |
@@ -225,7 +307,7 @@ public final class WiredServer: ObservableObject {
 
             let total = 4 + Int(length)
             guard receiveBuffer.count >= total else {
-                return // TCP 半帧，保留全部字节继续收。
+                return
             }
 
             let frameBytes = Array(receiveBuffer.prefix(total))
@@ -234,7 +316,25 @@ public final class WiredServer: ObservableObject {
 
             receiveBuffer.removeFirst(total)
             receiveBuffer = Data(receiveBuffer)
-            onFrame?(WiredFrame(opcode: opcode, payload: payload))
+
+            let frame = WiredFrame(opcode: opcode, payload: payload)
+            if opcode == 0x88 {
+                publishScreenshot(payload, at: Date())
+            }
+
+            // 快照当前注册表并分发全部 handler，不再由单一闭包互相覆盖或链式恢复。
+            let handlers = Array(frameHandlers.values)
+            for handler in handlers {
+                handler(frame)
+            }
+        }
+    }
+
+    private func publishScreenshot(_ data: Data, at date: Date) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.lastScreenshotData = data
+            self.lastScreenshotAt = date
         }
     }
 

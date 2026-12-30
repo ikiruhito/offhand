@@ -15,8 +15,13 @@ struct ContentView: View {
     @State private var screenshot: UIImage?
     @State private var screenshotStatus = "尚未收到截图"
     @State private var lastActionStatus = ""
-    @State private var didConfigureFrameHandler = false
-    @State private var didAutoConnectRelay = false
+
+    private static let clockFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
 
     init(wired: WiredServer, relay: RelayClient) {
         _wired = ObservedObject(wrappedValue: wired)
@@ -30,7 +35,23 @@ struct ContentView: View {
                     Text("电脑连接状态：\(wiredStatusText)")
                         .fixedSize(horizontal: false, vertical: true)
 
-                    Text("中转状态：\(relay.status)")
+                    Text("中转状态：\(relay.state.title)")
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if let connectedSince = relay.connectedSince {
+                        Text("连接时刻：\(clockString(connectedSince))")
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Text("最近事件：\(relay.lastEvent)")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Text("最近 pong：\(lastPongText)")
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
@@ -50,29 +71,29 @@ struct ContentView: View {
                     TextField("服务器端口", text: $relayPort)
                         .keyboardType(.numberPad)
 
-                    HStack {
-                        Button("连接") {
-                            // 手动操作后不再因后续页面回调重复触发自动连接。
-                            didAutoConnectRelay = true
-                            relay.connect(
-                                host: relayHost,
-                                port: relayPort,
-                                wired: wired
-                            )
-                        }
-
-                        Spacer()
-
-                        Button("断开") {
-                            relay.disconnect()
-                        }
+                    // 独立成行，避免 Form/List 同行多按钮同时触发。
+                    Button("连接") {
+                        relay.connect(
+                            host: relayHost,
+                            port: relayPort,
+                            wired: wired
+                        )
                     }
+                    .buttonStyle(.borderless)
+                    .disabled(connectButtonDisabled)
+
+                    Button("断开") {
+                        relay.disconnect()
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(disconnectButtonDisabled)
                 }
 
                 Section("截图") {
                     Button("截图（宽 1280，质量 80）") {
                         send(0x08, payload: screenshotPayload())
                     }
+                    .buttonStyle(.borderless)
 
                     Text(screenshotStatus)
                         .font(.footnote)
@@ -107,7 +128,6 @@ struct ContentView: View {
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
-            configureFrameHandlerIfNeeded()
             backgroundAudio.refreshStatus()
             autoConnectRelayIfNeeded()
         }
@@ -117,8 +137,46 @@ struct ContentView: View {
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
                 backgroundAudio.refreshStatus()
+                relay.resumeIfNeeded()
             }
         }
+        .onReceive(wired.$lastScreenshotData) { data in
+            guard let data = data else { return }
+            if let image = UIImage(data: data) {
+                screenshot = image
+                screenshotStatus = "已收到截图，JPEG 数据 \(data.count) 字节"
+            } else {
+                screenshot = nil
+                screenshotStatus = "收到 0x88，但 JPEG 解码失败"
+            }
+        }
+    }
+
+    private var connectButtonDisabled: Bool {
+        switch relay.state {
+        case .connecting, .connected:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private var disconnectButtonDisabled: Bool {
+        switch relay.state {
+        case .idle, .manuallyDisconnected:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private var lastPongText: String {
+        guard let lastPongAt = relay.lastPongAt else { return "暂无" }
+        return clockString(lastPongAt)
+    }
+
+    private func clockString(_ date: Date) -> String {
+        Self.clockFormatter.string(from: date)
     }
 
     private var wiredStatusText: String {
@@ -138,14 +196,8 @@ struct ContentView: View {
     }
 
     private func autoConnectRelayIfNeeded() {
-        guard !didAutoConnectRelay else { return }
-        didAutoConnectRelay = true
-
-        let cleanHost = relayHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanHost.isEmpty else { return }
-
-        relay.connect(
-            host: cleanHost,
+        relay.autoConnectIfNeeded(
+            host: relayHost,
             port: relayPort,
             wired: wired
         )
@@ -159,33 +211,6 @@ struct ContentView: View {
         }
         payload.append(UInt8(80))
         return payload
-    }
-
-    private func configureFrameHandlerIfNeeded() {
-        guard !didConfigureFrameHandler else { return }
-        didConfigureFrameHandler = true
-
-        let screenshotBinding = $screenshot
-        let screenshotStatusBinding = $screenshotStatus
-
-        wired.onFrame = { frame in
-            DispatchQueue.main.async {
-                switch frame.opcode {
-                case 0x88:
-                    if let image = UIImage(data: frame.payload) {
-                        screenshotBinding.wrappedValue = image
-                        screenshotStatusBinding.wrappedValue =
-                            "已收到截图，JPEG 数据 \(frame.payload.count) 字节"
-                    } else {
-                        screenshotStatusBinding.wrappedValue =
-                            "收到 0x88，但 JPEG 解码失败"
-                    }
-
-                default:
-                    break
-                }
-            }
-        }
     }
 
     private func send(_ opcode: UInt8, payload: Data = Data()) {
