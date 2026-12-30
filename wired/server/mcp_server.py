@@ -120,6 +120,7 @@ class PhoneBridge(object):
         self.lock = threading.RLock()
         self.shot_dir = Path("offhand_screenshots")
         self.shot_counter = 0
+        self.command_counter = 0
 
     def _close_unlocked(self):
         sock = self.sock
@@ -176,7 +177,7 @@ class PhoneBridge(object):
                     opcode, payload = read_frame(self.sock)
                     if opcode == 0x88:
                         break
-                    # 忽略 pong 或中转链路附带状态文本，继续等当前截图。
+                    # 忽略 pong、远程命令响应 0x89 或其它帧，继续等当前截图。
             except Exception:
                 self._close_unlocked()
                 raise
@@ -190,6 +191,70 @@ class PhoneBridge(object):
             path = (self.shot_dir / filename).resolve()
             path.write_bytes(payload)
             return str(path)
+
+    def run_command(self, command, timeout=60):
+        """在电脑后台执行 PowerShell 命令，并等待同 id 的 0x89 响应。"""
+        if not isinstance(command, str) or not command:
+            raise ValueError("command 必须是非空字符串")
+        try:
+            timeout_sec = int(timeout)
+        except (TypeError, ValueError):
+            raise ValueError("timeout 必须在 1..600 之间") from None
+        if isinstance(timeout, bool) or not 1 <= timeout_sec <= 600:
+            raise ValueError("timeout 必须在 1..600 之间")
+
+        command_bytes = command.encode("utf-8")
+        if not command_bytes or len(command_bytes) > 65536:
+            raise ValueError("command UTF-8 字节数必须在 1..65536 之间")
+
+        with self.lock:
+            # self.lock 同时保护递增计数器和整条帧的收发，避免响应串线。
+            self.command_counter = (
+                self.command_counter + 1
+            ) & 0xFFFFFFFF
+            command_id = self.command_counter
+            payload = (
+                struct.pack(">IH", command_id, timeout_sec) + command_bytes
+            )
+
+            try:
+                self._send_unlocked(0x09, payload)
+                sock = self.sock
+                old_timeout = sock.gettimeout()
+                sock.settimeout(timeout_sec + 30)
+                try:
+                    while True:
+                        opcode, response_payload = read_frame(sock)
+                        if opcode != 0x89:
+                            # 忽略 pong、0x88 截图帧及无关帧，继续等命令响应。
+                            continue
+                        if len(response_payload) < 4:
+                            raise ValueError("远程命令响应过短")
+                        response_id = struct.unpack(
+                            ">I", response_payload[:4]
+                        )[0]
+                        if response_id != command_id:
+                            # 其他命令的迟到响应不属于当前请求。
+                            continue
+                        if len(response_payload) < 9:
+                            raise ValueError("远程命令响应格式错误")
+
+                        _, exit_code, flags = struct.unpack(
+                            ">IiB", response_payload[:9]
+                        )
+                        output = response_payload[9:].decode(
+                            "utf-8", errors="replace"
+                        )
+                        result = "exitCode=%d\n%s" % (exit_code, output)
+                        if flags & 0x01:
+                            result += "\n（输出已截断，超过 256KiB 上限）"
+                        return result
+                finally:
+                    # 无论成功或异常都恢复等待前的 socket 超时。
+                    sock.settimeout(old_timeout)
+            except Exception:
+                self._close_unlocked()
+                raise
 
     def mouse_move(self, dx, dy):
         dx = int(dx)
@@ -316,6 +381,27 @@ TOOL_DEFINITIONS = [
         "description": "释放全部已按下鼠标键和键盘键。",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "run_command",
+        "description": "在后台异步执行 PowerShell 命令，隐藏窗口且不抢鼠标键盘桌面；适合写 Word/文档、处理文件和查询，stdout 与 stderr 合并后的输出回传。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "要后台执行的 PowerShell 命令",
+                },
+                "timeout": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 600,
+                    "default": 60,
+                    "description": "命令超时秒数",
+                },
+            },
+            "required": ["command"],
+        },
+    },
 ]
 
 
@@ -348,6 +434,10 @@ class MCPServer(object):
             )
         if name == "stop":
             return self.bridge.stop()
+        if name == "run_command":
+            return self.bridge.run_command(
+                args.get("command"), timeout=args.get("timeout", 60)
+            )
         raise ValueError("未知工具: %s" % name)
 
     def handle(self, request):
@@ -434,3 +524,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
