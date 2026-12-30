@@ -156,7 +156,7 @@ public final class WiredServer: ObservableObject {
     }
 
     private func accept(_ newConnection: NWConnection) {
-        // 骨架一次只服务一个接收端；新连接替换旧连接。
+        // 一次只服务一个接收端；新连接替换旧连接。
         self.connection?.cancel()
         self.connection = newConnection
         self.ready = false
@@ -211,28 +211,29 @@ public final class WiredServer: ObservableObject {
 
     private func drainFrames() throws {
         while receiveBuffer.count >= 4 {
+            // Data 经过删除后可能有非零 startIndex，因此这里只用顺序前缀和数组索引。
+            let header = Array(receiveBuffer.prefix(4))
             let length: UInt32 =
-                (UInt32(receiveBuffer[0]) << 24) |
-                (UInt32(receiveBuffer[1]) << 16) |
-                (UInt32(receiveBuffer[2]) << 8) |
-                UInt32(receiveBuffer[3])
+                (UInt32(header[0]) << 24) |
+                (UInt32(header[1]) << 16) |
+                (UInt32(header[2]) << 8) |
+                UInt32(header[3])
 
             guard length >= 1, length <= maxFrameLength else {
                 throw WiredServerError.invalidFrameLength(length)
             }
+
             let total = 4 + Int(length)
             guard receiveBuffer.count >= total else {
-                return // TCP 半帧，继续收。
+                return // TCP 半帧，保留全部字节继续收。
             }
 
-            let opcode = receiveBuffer[4]
-            let payload: Data
-            if length == 1 {
-                payload = Data()
-            } else {
-                payload = receiveBuffer.subdata(in: 5..<total)
-            }
-            receiveBuffer.removeSubrange(0..<total)
+            let frameBytes = Array(receiveBuffer.prefix(total))
+            let opcode = frameBytes[4]
+            let payload = Data(frameBytes.dropFirst(5))
+
+            receiveBuffer.removeFirst(total)
+            receiveBuffer = Data(receiveBuffer)
             onFrame?(WiredFrame(opcode: opcode, payload: payload))
         }
     }
